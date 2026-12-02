@@ -1,0 +1,63 @@
+name: Rust client
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --locked
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Exercise Linux TUN in an isolated network namespace
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          test_binary=$(cargo test --locked --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null) | .executable')
+          sudo unshare --net "$test_binary" --ignored linux_packet_roundtrip_and_route_cleanup
+          sudo unshare --net -- bash -eu -c 'ip link set lo up; "$1" --ignored native_adapter_udp_round_trip' bash "$test_binary"
+      - name: Exercise macOS utun
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          test_binary=$(cargo test --locked --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null) | .executable')
+          sudo "$test_binary" --ignored native_adapter_udp_round_trip
+      - name: Exercise the Windows adapter
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
+            throw "Unexpected Wintun archive digest"
+          }
+          $driver = Join-Path $env:RUNNER_TEMP "driver"
+          Expand-Archive $archive -DestinationPath $driver
+          $testBinary = cargo test --locked --no-run --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.profile.test -and $_.executable } |
+            Select-Object -ExpandProperty executable
+          if (-not $testBinary) { throw "Could not locate test executable" }
+          Copy-Item "$driver/wintun/bin/amd64/wintun.dll" (Split-Path $testBinary)
+          $rule = New-NetFirewallRule -DisplayName "openfortivpn loopback test" -Direction Inbound -Action Allow -Program $testBinary -Protocol UDP -LocalAddress 192.0.2.1 -RemoteAddress 192.0.2.2
+          try {
+            cargo test --locked -- --ignored --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw "Windows adapter tests failed" }
+          } finally {
+            Remove-NetFirewallRule -Name $rule.Name
+          }

@@ -1,256 +1,63 @@
-openfortivpn
-============
+# openfortivpn
 
-openfortivpn is a client for PPP+TLS VPN tunnel services.
-It spawns a pppd process and operates the communication between the gateway and
-this process.
+openfortivpn connects to Fortinet SSL VPN gateways. The Rust client negotiates PPP over TLS and carries IPv4 packets between the gateway and a native tunnel interface. It uses Wintun on Windows, TUN on Linux, and utun on macOS.
 
-It is compatible with Fortinet VPNs.
+## Build
 
-Usage
------
+Install stable Rust and a C toolchain for the TLS cryptography dependency. On Windows, use the Rust MSVC toolchain and Visual Studio Build Tools with **Desktop development with C++**. On macOS, install the Xcode Command Line Tools.
 
-```shell
-man openfortivpn
+```sh
+cargo build --release --locked
 ```
 
-Examples
---------
+### Windows
 
-* Simply connect to a VPN:
-  ```shell
-  openfortivpn vpn-gateway:8443 --username=foo
-  ```
+The native client requires Windows 10 version 2004 (build 19041) or later, including Windows 11.
 
-* Connect to a VPN using an authentication realm:
-  ```shell
-  openfortivpn vpn-gateway:8443 --username=foo --realm=bar
-  ```
+1. Download the official [Wintun 0.14.1 archive](https://www.wintun.net/). Its published SHA-256 is `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`.
+2. Copy the DLL matching the executable's architecture (for x64, `wintun/bin/amd64/wintun.dll`) next to `target\release\openfortivpn.exe`. Keep the executable and DLL in an administrator-controlled directory when installing them.
+3. Open an elevated PowerShell and connect.
 
-* Store password securely with a pinentry program:
-  ```shell
-  openfortivpn vpn-gateway:8443 --username=foo --pinentry=pinentry-mac
-  ```
+```powershell
+.\target\release\openfortivpn.exe vpn.example.com:8443 --username alice
+```
 
-* Connect with a user certificate and no password:
-  ```shell
-  openfortivpn vpn-gateway:8443 --username= --password= --user-cert=cert.pem --user-key=key.pem
-  ```
+### Linux and macOS
 
-* Connect using SAML login:
-  ```shell
-  openfortivpn vpn-gateway:8443 --saml-login
-  ```
+On Linux, enable `/dev/net/tun` and install iproute2. VPN DNS configuration requires either systemd-resolved with `resolvectl` or `resolvconf`. macOS uses the system's `route` and `scutil` utilities.
 
-* Don't set IP routes and don't add VPN nameservers to `/etc/resolv.conf`:
-  ```shell
-  openfortivpn vpn-gateway:8443 -u foo --no-routes --no-dns --pppd-no-peerdns
-  ```
+```sh
+sudo ./target/release/openfortivpn vpn.example.com:8443 --username alice
+```
 
-* Using a configuration file:
-  ```shell
-  openfortivpn -c /etc/openfortivpn/my-config
-  ```
+## Connect
 
-  With `/etc/openfortivpn/my-config` containing:
-  ```ini
-  host = vpn-gateway
-  port = 8443
-  username = foo
-  set-dns = 0
-  pppd-use-peerdns = 0
-  # X509 certificate sha256 sum, trust only this one!
-  trusted-cert = e46d4aff08ba6914e64daa85bc6112a422fa7ce16631bff0b592a28556f993db
-  ```
+Enter the password at the prompt, or use `--pinentry PROGRAM` for password and one-time code prompts. For SAML login, use `--saml-login` and open the printed URL in your browser. An external sign-in helper can supply a session cookie on standard input using `--cookie-on-stdin`. Press Ctrl+C to close the tunnel and release its routes and DNS settings.
 
-* For the full list of config options, see the `CONFIGURATION` section of
-  ```shell
-  man openfortivpn
-  ```
-
-Smartcard
----------
-
-Smartcard support needs `openssl pkcs engine` and `opensc` to be installed.
-The pkcs11-engine from libp11 needs to be compiled with p11-kit-devel installed.
-Check [#464](https://github.com/adrienverge/openfortivpn/issues/464) for a discussion
-of known issues in this area.
-
-Building on Fedora since [this
-update](https://src.fedoraproject.org/rpms/openssl/c/13b583a535e62d12521cfeb5088a68e5811eb6e6?branch=rawhide)
-will NOT include engine support unless `openssl-devel-engine` is installed. Try
-first to use `pkcs11-provider` on OpenSSL >= 3.0.
-
-To make use of your smartcard put at least `pkcs11:` to the user-cert config or commandline
-option. It takes the full or a partial PKCS#11 token URI.
+The client reads `%ProgramData%\openfortivpn\config` on Windows and `/etc/openfortivpn/config` on Unix. Select another profile with `-c FILE`. Command-line options take precedence. For example, a profile for a private gateway CA might contain
 
 ```ini
-user-cert = pkcs11:
-user-cert = pkcs11:token=someuser
-user-cert = pkcs11:model=PKCS%2315%20emulated;manufacturer=piv_II;serial=012345678;token=someuser
-username =
-password =
+host = vpn.example.com
+port = 8443
+username = alice
+realm = staff
+ca-file = /path/to/vpn-ca.pem
 ```
 
-In most cases `user-cert = pkcs11:` will do it, but if needed you can get the token-URI
-with `p11tool --list-token-urls`.
+The client verifies the gateway against the operating system's CA store and any additional certificates in the supplied PEM CA file. The `trusted-cert` option accepts an explicitly trusted SHA-256 fingerprint of the DER-encoded gateway certificate. PEM client certificates use `--user-cert` and `--user-key`.
 
-Multiple readers are currently not supported.
+Gateway split routes apply automatically. A full tunnel uses two IPv4 /1 routes to keep the original default route intact. Use `--no-routes` or `--no-dns` to manage these settings separately. IPv6 traffic continues to use the host's existing routing. Run `openfortivpn --help` for the Rust client's supported options.
 
-Smartcard support has been tested with Yubikey under Linux, but other PIV enabled
-smartcards may work too. On Mac OS X Mojave it is known that the pkcs engine-by-id
-is not found.
+For networks that require an HTTP CONNECT proxy, set `HTTPS_PROXY` or `ALL_PROXY` to `http://host:port`. Use `NO_PROXY` for hosts that should connect directly. The client verifies the gateway certificate through the proxy.
 
-Installing
-----------
+## Test
 
-### Installing existing packages
-
-Some Linux distributions provide `openfortivpn` packages:
-* [Fedora / CentOS](https://packages.fedoraproject.org/pkgs/openfortivpn)
-* [openSUSE / SLE](https://software.opensuse.org/package/openfortivpn)
-* [Gentoo](https://packages.gentoo.org/packages/net-vpn/openfortivpn)
-* [NixOS](https://github.com/NixOS/nixpkgs/tree/master/pkgs/by-name/op/openfortivpn)
-* [Arch Linux](https://archlinux.org/packages/extra/x86_64/openfortivpn)
-* [Debian](https://packages.debian.org/stable/openfortivpn)
-* [Ubuntu](https://packages.ubuntu.com/search?keywords=openfortivpn)
-* [Solus](https://github.com/getsolus/packages/tree/main/packages/o/openfortivpn)
-* [Alpine Linux](https://pkgs.alpinelinux.org/package/edge/testing/x86_64/openfortivpn)
-
-On macOS both [Homebrew](https://formulae.brew.sh/formula/openfortivpn) and
-[MacPorts](https://ports.macports.org/port/openfortivpn)
-provide an `openfortivpn` package.
-Either [install Homebrew](https://brew.sh/) then install openfortivpn:
-```shell
-# Install 'Homebrew'
-/usr/bin/ruby -e "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/master/install)"
-
-# Install 'openfortivpn'
-brew install openfortivpn
+```sh
+cargo test --locked
 ```
 
-or [install MacPorts](https://www.macports.org/install.php) then install openfortivpn:
-```shell
-# Install 'openfortivpn'
-sudo port install openfortivpn
-```
+The ordinary test suite runs without administrator privileges. It includes a loopback TLS gateway that exercises login, tunnel negotiation, and IPv4 transfer. Privileged adapter tests exercise the operating system's packet and routing interfaces separately.
 
-A more complete overview can be obtained from [repology](https://repology.org/project/openfortivpn/versions).
+## Legacy Unix client
 
-### Building and installing from source
-
-For other distros, you'll need to build and install from source:
-
-1.  Install build dependencies.
-
-    * RHEL/CentOS/Fedora: `gcc` `automake` `autoconf` `openssl-devel` `make` `pkg-config`
-    * Debian/Ubuntu: `gcc` `automake` `autoconf` `libssl-dev` `make` `pkg-config`
-    * Arch Linux: `gcc` `automake` `autoconf` `openssl` `pkg-config`
-    * Gentoo Linux: `net-dialup/ppp` `pkg-config`
-    * openSUSE: `gcc` `automake` `autoconf` `libopenssl-devel` `pkg-config`
-    * macOS (Homebrew): `automake` `autoconf` `openssl@1.1` `pkg-config`
-    * FreeBSD: `automake` `autoconf` `libressl` `pkgconf`
-
-    On Linux, if you manage your kernel yourself, ensure to compile those modules:
-    ```text
-    CONFIG_PPP=m
-    CONFIG_PPP_ASYNC=m
-    ```
-
-    On macOS, install 'Homebrew' to install the build dependencies:
-    ```shell
-    # Install 'Homebrew'
-    /usr/bin/ruby -e "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/master/install)"
-
-    # Install Dependencies
-    brew install automake autoconf openssl@1.1 pkg-config
-
-    # You may need to make this openssl available to compilers and pkg-config
-    export LDFLAGS="-L/usr/local/opt/openssl/lib $LDFLAGS"
-    export CPPFLAGS="-I/usr/local/opt/openssl/include $CPPFLAGS"
-    export PKG_CONFIG_PATH="/usr/local/opt/openssl/lib/pkgconfig:$PKG_CONFIG_PATH"
-    ```
-
-2.  Build and install.
-
-    ```shell
-    ./autogen.sh
-    ./configure --prefix=/usr/local --sysconfdir=/etc
-    make
-    sudo make install
-    ```
-
-    If targeting platforms with pppd < 2.5.0 such as current version of macOS,
-    we suggest you configure with option --enable-legacy-pppd:
-
-    ```shell
-    ./autogen.sh
-    ./configure --prefix=/usr/local --sysconfdir=/etc --enable-legacy-pppd
-    make
-    sudo make install
-    ```
-
-    If you need to specify the openssl location you can set the `$PKG_CONFIG_PATH`
-    environment variable. For fine-tuning check the available configure arguments
-    with `./configure --help` especially when you are cross compiling.
-
-    Finally, install runtime dependency `ppp` or `pppd`.
-
-Running as root?
-----------------
-
-openfortivpn needs elevated privileges at three steps during tunnel set up:
-
-* when spawning a `/usr/sbin/pppd` process;
-* when setting IP routes through VPN (when the tunnel is up);
-* when adding nameservers to `/etc/resolv.conf` (when the tunnel is up).
-
-For these reasons, you need to use `sudo openfortivpn`.
-If you need it to be usable by non-sudoer users, you might consider adding an
-entry in `/etc/sudoers` or a file under `/etc/sudoers.d`.
-
-For example:
-```shell
-visudo -f /etc/sudoers.d/openfortivpn
-```
-```text
-Cmnd_Alias  OPENFORTIVPN = /usr/bin/openfortivpn
-
-%adm       ALL = (ALL) OPENFORTIVPN
-```
-Adapt the above example by changing the `openfortivpn` path or choosing
-a group different from `adm` - such as a dedicated `openfortivpn` group.
-
-**Warning**: Make sure only trusted users can run openfortivpn as root!
-As described in [#54](https://github.com/adrienverge/openfortivpn/issues/54),
-a malicious user could use `--pppd-plugin` and `--pppd-log` options to divert
-the program's behaviour.
-
-SSO/SAML/2FA
-------------
-
-In some cases, the server may require the VPN client to load and interact
-with a web page containing JavaScript. Depending on the complexity of the
-web page, interpreting the web page might be beyond the reach of a command
-line program such as openfortivpn.
-
-In such cases, you may use an external program spawning a full-fledged
-web browser such as
-[openfortivpn-webview](https://github.com/gm-vm/openfortivpn-webview)
-to authenticate and retrieve a session cookie. This cookie can be fed
-to openfortivpn using option `--cookie-on-stdin`. Obviously, such a
-solution requires a graphic session.
-
-When started using `--saml-login` the program creates a web server that
-accepts SAML login requests. To login using SAML you just have to open
-`<your-vpn-domain>/remote/saml/start?redirect=1` and follow the login steps.
-At the end of the login process the page will be redirected to
-`http://127.0.0.1:8020/?id=<session-id>`
-
-Contributing
-------------
-
-Feel free to make pull requests!
-
-C coding style should follow the
-[Linux kernel coding style](https://www.kernel.org/doc/html/latest/process/coding-style.html).
+The original autotools build and its man page remain available for FreeBSD, OpenSSL engine/PKCS#11 smartcards, encrypted client keys, custom pppd plugins and scripts, and other Unix-specific behavior. See the [legacy client documentation](doc/legacy-client.md) for package installation, the C build, and its full option list.
