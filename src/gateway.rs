@@ -141,8 +141,9 @@ impl Session {
         let mut http = Http::new(&self.endpoint, None);
         let res = http
             .request("GET", "/remote/fortisslvpn_xml", Some(&self.cookie), "")
-            .await?;
-        res.success()?;
+            .await
+            .context("GET /remote/fortisslvpn_xml")?;
+        res.success().context("GET /remote/fortisslvpn_xml")?;
         let net = NetworkConfig::parse(&res.body, *self.endpoint.addr.ip())?;
         let stream = http.tunnel(&self.cookie).await?;
         Ok((stream, net))

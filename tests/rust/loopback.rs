@@ -97,6 +97,18 @@ impl Gateway {
         reply(&mut logout, "", "").await
     }
 
+    async fn saml_login(&self) -> Result<Socket> {
+        let mut socket = self.accept().await?;
+        let body = request(&mut socket, "GET /remote/saml/auth_id?id=saml-test", false).await?;
+        assert!(body.is_empty());
+        // FortiGate pads hexadecimal chunk sizes with spaces on SAML responses.
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nSet-Cookie: SVPNCOOKIE=loopback==; path=/; Secure\r\n\r\n5   \r\nret=1\r\n0\r\n\r\n")
+            .await?;
+        socket.flush().await?;
+        Ok(socket)
+    }
+
     async fn serve(&self, port: u16) -> Result<()> {
         let mut login = self.login().await?;
         request(&mut login, "GET /remote/index", true).await?;
@@ -113,6 +125,10 @@ impl Gateway {
         reply(&mut allocation, "", "").await?;
         drop(allocation);
 
+        self.serve_tunnel(port).await
+    }
+
+    async fn serve_tunnel(&self, port: u16) -> Result<()> {
         let mut tunnel = self.accept().await?;
         request(&mut tunnel, "GET /remote/fortisslvpn_xml", true).await?;
         reply(&mut tunnel, "", XML).await?;
@@ -171,8 +187,17 @@ async fn request(stream: &mut Socket, expected: &str, authenticated: bool) -> Re
 }
 
 async fn reply(stream: &mut Socket, headers: &str, body: &str) -> Result<()> {
+    reply_with_status(stream, "200 OK", headers, body).await
+}
+
+async fn reply_with_status(
+    stream: &mut Socket,
+    status: &str,
+    headers: &str,
+    body: &str,
+) -> Result<()> {
     let response = format!(
-        "HTTP/1.1 200 OK\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await?;
@@ -285,6 +310,142 @@ async fn memory_tunnel(
 async fn authenticated_tunnel_round_trip() -> Result<()> {
     let mock = Gateway::new().await?;
     round_trip(&mock, &mock.config()?).await
+}
+
+#[tokio::test]
+async fn saml_login_accepts_padded_chunk_sizes() -> Result<()> {
+    let mock = Gateway::new().await?;
+    let mut config = mock.config()?;
+    config.saml_session_id = Some("saml-test".into());
+    let server = async {
+        let _socket = mock.saml_login().await?;
+        // Verify the resulting session sends its cookie on a subsequent request.
+        mock.logout().await
+    };
+    let client = async {
+        let session = gateway::login(&config).await?;
+        session.logout().await
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(server, client)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn saml_tunnel_survives_disabled_web_portal() -> Result<()> {
+    for status in ["401 Unauthorized", "403 Forbidden"] {
+        let mock = Gateway::new().await?;
+        let mut config = mock.config()?;
+        config.saml_session_id = Some("saml-test".into());
+        let server = async {
+            let mut socket = mock.saml_login().await?;
+            for path in ["GET /remote/index", "GET /remote/fortisslvpn"] {
+                request(&mut socket, path, true).await?;
+                reply_with_status(&mut socket, status, "", "Web portal disabled").await?;
+            }
+            drop(socket);
+            mock.serve_tunnel(39394).await
+        };
+        let client = async {
+            let mut session = gateway::login(&config).await?;
+            let (stream, network) = session.establish().await?;
+            memory_tunnel(stream, network, 39394).await?;
+            session.logout().await
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::try_join!(server, client)
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+async fn expect_no_further_request(socket: &mut Socket) -> Result<()> {
+    let mut byte = [0];
+    match socket.read(&mut byte).await {
+        Ok(0) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(())
+        }
+        result => anyhow::bail!("client sent a request after access was denied: {result:?}"),
+    }
+}
+
+#[tokio::test]
+async fn disabled_web_portal_does_not_hide_tunnel_configuration_denial() -> Result<()> {
+    let mock = Gateway::new().await?;
+    let config = mock.config()?;
+    let server = async {
+        let mut socket = mock.login().await?;
+        for path in ["GET /remote/index", "GET /remote/fortisslvpn"] {
+            request(&mut socket, path, true).await?;
+            reply_with_status(&mut socket, "403 Forbidden", "", "Web portal disabled").await?;
+        }
+        drop(socket);
+        let mut socket = mock.accept().await?;
+        request(&mut socket, "GET /remote/fortisslvpn_xml", true).await?;
+        reply_with_status(&mut socket, "403 Forbidden", "", "Tunnel access denied").await?;
+        expect_no_further_request(&mut socket).await
+    };
+    let client = async {
+        let mut session = gateway::login(&config).await?;
+        let error = session
+            .establish()
+            .await
+            .err()
+            .context("accepted denied tunnel")?;
+        let message = format!("{error:#}");
+        ensure!(message.contains("GET /remote/fortisslvpn_xml"), "{message}");
+        ensure!(message.contains("gateway returned HTTP 403"), "{message}");
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(server, client)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn allocation_still_rejects_explicit_permission_denial() -> Result<()> {
+    let mock = Gateway::new().await?;
+    let config = mock.config()?;
+    let server = async {
+        let mut socket = mock.login().await?;
+        request(&mut socket, "GET /remote/index", true).await?;
+        reply_with_status(
+            &mut socket,
+            "403 Forbidden",
+            "",
+            "<!--sslvpnerrmsgkey=sslvpn_login_permission_denied-->",
+        )
+        .await?;
+        expect_no_further_request(&mut socket).await
+    };
+    let client = async {
+        let mut session = gateway::login(&config).await?;
+        let error = session
+            .establish()
+            .await
+            .err()
+            .context("accepted denied allocation")?;
+        let message = format!("{error:#}");
+        ensure!(message.contains("GET /remote/index"), "{message}");
+        ensure!(message.contains("VPN access denied"), "{message}");
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(server, client)
+    })
+    .await??;
+    Ok(())
 }
 
 #[tokio::test]

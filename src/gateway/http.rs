@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::{io, ops::RangeInclusive, str, time::Duration};
+use std::{io, str, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use tokio::{
@@ -22,12 +22,12 @@ pub(super) struct Response {
 
 impl Response {
     pub(super) fn success(&self) -> Result<()> {
-        self.check_status(200..=200)
+        self.check_status(|status| status == 200)
     }
 
-    fn check_status(&self, allowed: RangeInclusive<u16>) -> Result<()> {
+    fn check_status(&self, allowed: impl FnOnce(u16) -> bool) -> Result<()> {
         ensure!(
-            allowed.contains(&self.status),
+            allowed(self.status),
             "gateway returned HTTP {}",
             self.status
         );
@@ -67,10 +67,13 @@ async fn chunked<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
     loop {
         field.clear();
         line(reader, 1024, &mut field).await?;
+        // FortiGate can pad chunk sizes with spaces (including SAML replies).
+        // Allow only trailing HTTP whitespace, also before a chunk extension.
         let size = str::from_utf8(&field[..field.len() - 2])?
             .split(';')
             .next()
-            .unwrap_or("");
+            .unwrap_or("")
+            .trim_end_matches([' ', '\t']);
         ensure!(
             !size.is_empty() && size.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid HTTP chunk size"
@@ -297,13 +300,18 @@ impl<'a> Http<'a> {
                 Err(error) if reused && closed_stream(&error) => {
                     // FortiOS can retire a previously persistent connection without
                     // announcing Connection: close. Only these allocation GETs replay.
-                    self.request("GET", path, Some(cookie), "").await?
+                    self.request("GET", path, Some(cookie), "").await
                 }
-                result => result?,
-            };
-            // Allocation is checked by the subsequent configuration request. Some
-            // versions redirect to the portal here. Never follow that Location.
-            res.check_status(200..=399)?;
+                result => result,
+            }
+            .with_context(|| format!("GET {path}"))?;
+            // These portal probes can return 401/403 when web mode is disabled,
+            // even for a session allowed to use tunnel mode. Like the C client,
+            // continue to the authoritative configuration request, which must
+            // return HTTP 200 and valid VPN XML. Still reject explicit VPN denial
+            // markers, and never follow portal redirects.
+            res.check_status(|status| matches!(status, 200..=399 | 401 | 403))
+                .with_context(|| format!("GET {path}"))?;
         }
         Ok(())
     }
@@ -340,11 +348,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decodes_space_padded_gateway_chunks() {
+        // FortiGate pads chunk sizes with spaces, including on SAML responses.
+        // Check extensions, the final chunk, and the next response boundary too.
+        let mut reader = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nSet-Cookie: SVPNCOOKIE=value=; Secure\r\n\r\n5   \r\nret=1\r\n000A \t;ext=a\r\n0123456789\r\n0 \t\r\nX-Trailer: y\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"[..];
+        let res = response(&mut reader).await.unwrap();
+        assert_eq!(res.body, b"ret=10123456789");
+        assert_eq!(res.cookies, ["value="]);
+        assert!(res.reusable);
+        let next = response(&mut reader).await.unwrap();
+        assert_eq!(next.status, 204);
+        assert!(next.body.is_empty());
+        assert!(reader.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_chunk_sizes_even_with_padding() {
+        for size in [
+            "", "   ", "\t", " 1", "\t1", "1 0", "1\t0", "+1", "-1", "0x1", "1g ", "1\x0b",
+            "1\x0c", "1\r", "1\u{a0}",
+        ] {
+            let data = format!("{size}\r\nx\r\n0\r\n\r\n");
+            let error = chunked(&mut data.as_bytes()).await.unwrap_err();
+            assert_eq!(error.to_string(), "invalid HTTP chunk size", "{size:?}");
+        }
+        for size in ["200001 ", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF "] {
+            let data = format!("{size}\r\n");
+            assert!(chunked(&mut data.as_bytes()).await.is_err(), "{size:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn refuses_ambiguous_or_truncated_bodies() {
         for data in [
             &b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ntiny"[..],
             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nab",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10   \r\nab",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1   \r\nx!!0\r\n\r\n",
         ] {
             assert!(response(&mut &data[..]).await.is_err());
         }
